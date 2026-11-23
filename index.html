@@ -2788,22 +2788,31 @@ async function api(payload) {
 async function _apiSend(payload) {
   if (SESSION && SESSION.token) payload.token = SESSION.token;
   payload._t = Date.now(); // bust GAS CacheService key so stale callback names are never served
-  return new Promise((resolve) => {
-    const cbName = 'cb_' + Math.random().toString(36).slice(2);
-    const encoded = encodeURIComponent(JSON.stringify(payload));
-    const url = API + '?callback=' + cbName + '&payload=' + encoded;
-    const script = document.createElement('script');
-    const timeout = setTimeout(() => { cleanup(); resolve({ ok: false, error: 'Request timed out.' }); }, 120000);
-    function cleanup() {
-      clearTimeout(timeout);
-      delete window[cbName];
-      if (script.parentNode) script.parentNode.removeChild(script);
+  // 23 Nov 2026: fetch with credentials:'omit' instead of a <script> (JSONP) tag.
+  // With two Google accounts signed in, Chrome sent Google cookies on the script
+  // tag, Apps Script redirected to an account chooser and every login failed with
+  // 'Cannot reach server.' Without cookies the anonymous web app answers normally.
+  const cbName = 'cb_' + Math.random().toString(36).slice(2);
+  const encoded = encodeURIComponent(JSON.stringify(payload));
+  const url = API + '?callback=' + cbName + '&payload=' + encoded;
+  const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const timeout = setTimeout(() => { if (ctl) ctl.abort(); }, 120000);
+  try {
+    const res = await fetch(url, { method: 'GET', credentials: 'omit', cache: 'no-store', redirect: 'follow', signal: ctl ? ctl.signal : undefined });
+    const txt = await res.text();
+    clearTimeout(timeout);
+    const pre = cbName + '(';
+    let body = txt.trim();
+    if (body.startsWith(pre)) {
+      body = body.slice(pre.length).replace(/\)\s*;?\s*$/, '');
     }
-    window[cbName] = (data) => { cleanup(); resolve(data); };
-    script.onerror = () => { cleanup(); resolve({ ok: false, error: 'Cannot reach server.' }); };
-    script.src = url;
-    document.head.appendChild(script);
-  });
+    try { return JSON.parse(body); }
+    catch (e) { return { ok: false, error: 'Cannot reach server.' }; }
+  } catch (e) {
+    clearTimeout(timeout);
+    if (e && e.name === 'AbortError') return { ok: false, error: 'Request timed out.' };
+    return { ok: false, error: 'Cannot reach server.' };
+  }
 }
 
 // ══════════════════════════════════════════════════
