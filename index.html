@@ -11532,9 +11532,13 @@ function printInvoice() {
         // FY tag: scan line descriptions for an explicit period (FY31.12.2025 etc.).
         // Stated period beats the invoice issue-date year, since an invoice issued
         // in 2026 commonly bills for FY ending 31.12.2025.
-        const _lines = Array.isArray(_inv.line_items) ? _inv.line_items : [];
-        for (const l of _lines) {
-          const m = String((l && l.desc) || '').match(/FY\s*(\d{1,2}[.\-\/]\d{1,2}[.\-\/]\d{2,4})/i);
+        // An invoice opened from the list carries its lines in desc1 (JSON), not line_items (27 Nov 2026:
+        // INV261108 'FY31.3.2023' was saved as FY31.12.2026 because only line_items was read).
+        let _lines = Array.isArray(_inv.line_items) && _inv.line_items.length ? _inv.line_items : [];
+        if (!_lines.length) { try { _lines = (typeof _parseInvLines === 'function') ? _parseInvLines(_inv) : []; } catch(e) { _lines = []; } }
+        const _fyTexts = _lines.map(l => String((l && l.desc) || '')).concat([String(_inv.desc2 || '')]);
+        for (const t of _fyTexts) {
+          const m = t.match(/FY\s*(\d{1,2}[.\-\/]\d{1,2}[.\-\/]\d{2,4})/i);
           if (m) { _fyTag = 'FY' + m[1].replace(/[\-\/]/g, '.'); break; }
         }
         if (!_fyTag) {
