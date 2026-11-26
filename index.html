@@ -727,6 +727,7 @@
       </div>
       <div id="dash-autocheck" style="margin:16px 0 0;display:none"></div>
       <div id="dash-recurring" style="margin:12px 0 0;display:none"></div>
+      <div id="dash-mbrs" style="margin:12px 0 0;display:none"></div>
       <div id="dash-acct-health" style="margin:16px 0 0"></div>
       <!-- ══ Scheduled Postings (recurring journals) ══ -->
       <div id="sched-due-banner" style="display:none;margin:16px 0 0;padding:14px 18px;border-radius:8px;background:#FFF8E1;border:1.5px solid #F9A825;align-items:center;gap:14px;flex-wrap:wrap"></div>
@@ -891,6 +892,7 @@
           <option value="Advisory">Advisory</option>
         </select>
       </div>
+      <div id="mbrs-jobs-panel" style="display:none"></div>
       <div id="mbrs-drafts-panel" style="display:none"></div>
       <div id="inv-drafts-banner" style="display:none"></div>
       <div class="card">
@@ -2748,7 +2750,7 @@ window.INV_STATUS_OVERRIDES = {
 // TIMED OUT recently (server may still have saved it), the user is asked before
 // it is sent again. request_id is also sent to the server so Apps Script can
 // dedupe on its side. Read actions are untouched.
-const _API_WRITE_RE = /^(save_|delete_|void_|recalc_|rebuild_|assign_)/;
+const _API_WRITE_RE = /^(save_|delete_|void_|recalc_|rebuild_|assign_|issue_)/;
 const _apiInflight = new Map();   // request_id -> Promise
 const _apiTimedOut = new Map();   // request_id -> timestamp of timeout
 function _apiReqId(payload) {
@@ -2878,6 +2880,7 @@ async function loadStartupSequence() {
   await loadDashboard();
   _removeWarm();
   try { renderRecurringDue(); } catch(e) {}
+  try { renderMbrsTracker(); } catch(e) {}
   setTimeout(() => { runDashAutoCheck(false).catch(e => console.warn('[autocheck]', e)); }, 3000);
 
   // Run sales-order auto-scans now that CLIENTS and INVOICES are loaded.
@@ -8802,6 +8805,7 @@ async function loadInvoices() {
     invalidateJtCache(); renderInvoices(); loadDashboard(); populateInvoiceDropdowns();
     try { _renderInvoiceDraftsBanner(); } catch(e) {}
     try { _renderMbrsDrafts(); } catch(e) { console.warn('mbrs drafts panel failed', e); }
+    try { loadMbrsJobs(); } catch(e) { console.warn('mbrs jobs panel failed', e); }
     try { runDataIntegrityChecks(); } catch(e) { console.warn('integrity check failed', e); }
     // After every invoice reload, clean up any pending SOs that are now
     // satisfied by an existing invoice. Catches the case where the user
@@ -9117,6 +9121,125 @@ function _renderInvoiceModalDraftsBanner() {
 }
 
 // Banner rendered above the invoices table when drafts exist.
+
+// ── MBRS jobs issued on the dashboard (Patch 10, 27 Nov 2026) ─────────────────
+// The MBRS filer queues each FRAZ / auditor request in the master (Allocation 2026,
+// DRAFT-yymmdd-NN). Peter enters price, preparer, reviewer and the invoice number
+// here; the backend (issue_mbrs_job) creates the invoice and the filer writes
+// Allocation 2026, Inv - Raw data, Due (to) and GL 2026 within 15 minutes.
+// No email reply is read, so nothing can be missed. The tracker shows every job
+// until the master holds it.
+const MBRS_PREPARERS = ['ET', 'Koay', 'Ivy', 'KC'];
+const MBRS_REVIEWERS = ['KC', 'ET', 'Koay'];
+window.MBRS_JOBS = window.MBRS_JOBS || null;
+function _mbrsIsPrincipal() { return !!(SESSION && SESSION.user && (SESSION.user.name === 'Principal' || SESSION.user.role === 'admin')); }
+function _mbrsAgeMin(iso) { const t = Date.parse(iso || ''); return isNaN(t) ? 0 : (Date.now() - t) / 60000; }
+// Status of every job: to issue (queued in the master), waiting for the master, failed, done.
+function mbrsJobStatus(J) {
+  const out = { toIssue: [], waiting: [], failed: [], done: [] };
+  if (!J || !J.ok) return out;
+  (J.queued || []).forEach(q => out.toIssue.push(q));
+  (J.issued || []).forEach(x => {
+    if (x.applied_at) out.done.push(x);
+    else if (/INCOMPLETE|ERROR/.test(String(x.result || '')) || _mbrsAgeMin(x.issued_at) > 60) out.failed.push(x);
+    else out.waiting.push(x);
+  });
+  return out;
+}
+function _mbrsDefaultPrice(party) {
+  const k = String(party || '').trim().toUpperCase().slice(0, 12);
+  const hit = (INVOICES || []).filter(i => /MBRS/i.test(String(i.desc1 || '')) && String(i.billing_party || '').toUpperCase().indexOf(k) === 0)
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))[0];
+  return hit ? parseFloat(hit.amount) || 250 : 250;
+}
+function _mbrsKnownBilling(job) {
+  const c = (CLIENTS || []).find(x => x.name && job.client_name && x.name.toUpperCase().indexOf(job.client_name.toUpperCase()) !== -1);
+  return !!((c && c.billing_addr) || /FRAZ|EJ LOH/i.test(job.billing_party || ''));
+}
+async function loadMbrsJobs(fresh) {
+  if (!_mbrsIsPrincipal()) return;
+  let res;
+  try { res = await api({ action: 'get_mbrs_jobs', fresh: !!fresh }); } catch (e) { res = { ok: false, error: String(e) }; }
+  if (res && res.ok) window.MBRS_JOBS = res;
+  else if (res && /unknown action/i.test(res.error || '')) window.MBRS_JOBS = { ok: false, unknown: true };
+  try { renderMbrsJobsPanel(); } catch (e) { console.warn(e); }
+  try { renderMbrsTracker(); } catch (e) { console.warn(e); }
+}
+function renderMbrsJobsPanel() {
+  const host = document.getElementById('mbrs-jobs-panel');
+  if (!host) return;
+  const J = window.MBRS_JOBS;
+  if (!_mbrsIsPrincipal() || !J || !J.ok || !(J.queued || []).length) { host.style.display = 'none'; host.innerHTML = ''; return; }
+  const esc = _mbrsEsc, jobs = J.queued.slice().sort((a, b) => String(a.draft_ref).localeCompare(String(b.draft_ref)));
+  const sugg = _suggestInvNos(jobs.length + (window.DRAFT_INVOICES || []).length);
+  const today = (typeof _agLocalToday === 'function') ? _agLocalToday() : new Date().toISOString().slice(0, 10);
+  const opt = (list, sel) => list.map(n => `<option value="${n}"${n === sel ? ' selected' : ''}>${n}</option>`).join('');
+  const inp = 'font-size:12px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text)';
+  const rows = jobs.map((j, k) => {
+    const known = _mbrsKnownBilling(j);
+    return `<tr data-ref="${esc(j.draft_ref)}">
+      <td><strong style="font-size:13px">${esc(j.client_name)}</strong><br><span style="font-size:11px;color:var(--text3)">${esc(j.billing_party)} · ${esc(String(j.fy || '').replace(/^[\s-]+/, ''))} · ${esc(j.draft_ref)}</span>${known ? '' : '<br><span style="font-size:11px;color:var(--red)">Add this client (with its billing party) in the Client Registry first</span>'}</td>
+      <td><input type="number" class="mj-amt" min="51" step="1" value="${j.amount || _mbrsDefaultPrice(j.billing_party)}" style="width:80px;text-align:right;${inp}"></td>
+      <td><select class="mj-prep" style="${inp}">${opt(MBRS_PREPARERS, j.preparer && MBRS_PREPARERS.indexOf(j.preparer) >= 0 ? j.preparer : 'ET')}</select></td>
+      <td><select class="mj-rev" style="${inp}">${opt(MBRS_REVIEWERS, 'KC')}</select></td>
+      <td><input type="date" class="mj-date" value="${today}" style="${inp}"></td>
+      <td><input type="text" class="mj-no" value="${sugg[k]}" maxlength="12" style="width:100px;font-family:'DM Mono',monospace;${inp}"></td>
+      <td><button class="btn btn-primary btn-sm" onclick="issueMbrsJob('${esc(j.draft_ref)}', this)"${known ? '' : ' disabled'}>Issue</button></td>
+    </tr>`;
+  }).join('');
+  host.style.display = 'block';
+  host.innerHTML = `<div class="card" style="border:1px solid var(--amber);margin-bottom:12px">
+    <div style="padding:12px 14px 4px">
+      <div style="font-weight:600;font-size:13px;color:var(--amber)">${jobs.length} MBRS job${jobs.length > 1 ? 's' : ''} to issue</div>
+      <div style="font-size:12px;color:var(--text3);margin-top:2px">Set the price, preparer, reviewer and invoice number, then Issue. The invoice is created now; the master Excel (Allocation 2026, Inv - Raw data, Due (to), GL 2026) is written by the MBRS filer within 15 minutes. You do not need to reply to the filer by email.</div>
+    </div>
+    <table><thead><tr><th>Client</th><th>Price (RM)</th><th>Preparer</th><th>Reviewer</th><th>Invoice date</th><th>Invoice No.</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+  </div>`;
+}
+async function issueMbrsJob(ref, btn) {
+  const J = window.MBRS_JOBS, j = J && (J.queued || []).find(x => x.draft_ref === ref);
+  if (!j) { toast('Job not found - reload the page.', 'error'); return; }
+  const tr = btn && btn.closest('tr'), val = c => String(((tr && tr.querySelector(c)) || {}).value || '').trim();
+  const amount = parseFloat(val('.mj-amt')), prep = val('.mj-prep'), rev = val('.mj-rev'), date = val('.mj-date'), invNo = val('.mj-no').toUpperCase();
+  if (!(amount > 50)) { toast('Price must be more than RM50.', 'error'); return; }
+  if (prep === rev) { toast('Preparer and reviewer must be different people.', 'error'); return; }
+  if (!/^INV\d{6,}[A-Z]?$/.test(invNo)) { toast('Invoice number must look like INV261108.', 'error'); return; }
+  const clash = (INVOICES || []).find(i => String(i.inv_no || '').trim().toUpperCase() === invNo && String(i.status || '').toLowerCase() !== 'cancelled');
+  if (clash) { toast(invNo + ' is already used for ' + (clash.client_name || 'another invoice') + '.', 'error'); return; }
+  if (!confirm(`Issue ${j.client_name} as ${invNo}, RM ${amount.toFixed(2)}, preparer ${prep}, reviewer ${rev}, dated ${date}?\n\nThe invoice is created now; the master Excel is updated within 15 minutes.`)) return;
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  let res;
+  try { res = await api({ action: 'issue_mbrs_job', draft_ref: ref, inv_no: invNo, date: date, amount: amount, preparer: prep, reviewer: rev, client_name: j.client_name, fy: j.fy, billing_party: j.billing_party }); }
+  catch (e) { res = { ok: false, error: String(e) }; }
+  if (!res || !res.ok) {
+    const err = (res && res.error) || 'no response';
+    toast(/unknown action/i.test(err) ? 'The backend does not have Patch 10 yet - it needs installing and a new deployment.' : err, 'error');
+    if (btn) { btn.disabled = false; btn.textContent = 'Issue'; }
+    return;
+  }
+  toast(res.message || (invNo + ' issued.'), 'success');
+  await loadInvoices();
+  try { if (typeof loadAllocations === 'function') await loadAllocations(); } catch (e) {}
+  await loadMbrsJobs(true);
+  if (res.inv_id && (INVOICES || []).some(i => String(i.inv_id) === String(res.inv_id))) previewInvoiceById(res.inv_id);
+}
+function renderMbrsTracker() {
+  const el = document.getElementById('dash-mbrs');
+  if (!el) return;
+  const J = window.MBRS_JOBS;
+  if (!_mbrsIsPrincipal() || !J || !J.ok) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const S = mbrsJobStatus(J), esc = _mbrsEsc;
+  if (!S.toIssue.length && !S.waiting.length && !S.failed.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const line = (cls, txt) => `<div style="font-size:12px;padding:3px 0;color:${cls}">${txt}</div>`;
+  let h = '';
+  S.toIssue.forEach(j => { h += line('var(--text)', `🟡 <strong>${esc(j.client_name)}</strong> (${esc(j.billing_party)}, ${esc(String(j.fy || '').replace(/^[\s-]+/, ''))}) — waiting for you to issue`); });
+  S.waiting.forEach(x => { h += line('var(--text2)', `⏳ ${esc(x.inv_no)} ${esc(x.client_name)} — issued ${Math.round(_mbrsAgeMin(x.issued_at))} min ago, master update pending`); });
+  S.failed.forEach(x => { h += line('var(--red)', `🔴 ${esc(x.inv_no)} ${esc(x.client_name)} — not fully in the master: ${esc(x.result || 'no update for over an hour (is the MBRS filer running?)')}`); });
+  el.style.display = '';
+  el.innerHTML = `<div style="padding:10px 16px;border-radius:8px;border:1.5px solid ${S.failed.length ? 'var(--red)' : 'var(--amber)'};background:var(--surface2)">
+    <div style="display:flex;align-items:center;gap:10px"><div style="font-weight:600;font-size:13px;flex:1">📄 MBRS jobs</div>${S.toIssue.length ? `<button class="btn btn-secondary btn-sm" onclick="showPage('invoices')">Issue on the Invoices page</button>` : ''}</div>${h}</div>`;
+}
+
 // ── MBRS draft invoices (Patch 9, 18 Nov 2026) ───────────────────────────────
 // The MBRS filer no longer picks invoice numbers. A priced MBRS job arrives here
 // as a draft (status 'draft', blank inv_no, draft_ref DRAFT-yymmdd-NN). Peter keys
@@ -16481,6 +16604,13 @@ async function runSyncTallyCheck(opts) {
   }
   const R = buildSyncTally(raw);
   R.loadErrors = loadErr;
+  try {
+    const mj = await safe(() => api({ action: 'get_mbrs_jobs' }));
+    R.mbrs = (mj && mj.ok) ? mj : { ok: false, unknown: /unknown action/i.test((mj && mj.error) || ''), error: (mj && mj.error) || 'no response' };
+    if (R.mbrs.ok) { window.MBRS_JOBS = R.mbrs; try { renderMbrsTracker(); renderMbrsJobsPanel(); } catch(e) {} }
+    const S = mbrsJobStatus(R.mbrs);
+    if (S.toIssue.length || S.failed.length) R.issues++;
+  } catch(e) {}
   R.backend = (raw.backend && !raw.backend._unknown && !raw.backend._error) ? raw.backend : (raw.backend || {});
   if (!(R.backend.patch1_idempotency && R.backend.patch2_pv_numbers && R.backend.patch4)) R.issues++;
   R.master = raw.master && raw.master.ok !== false ? Object.assign({ ok: true }, raw.master) : (raw.master || { ok: false, error: 'not read' });
@@ -16515,6 +16645,9 @@ function syncTallyAreas(R) {
   if (!M.ok) a.push('master: not read');
   else if (R.masterCheck) { const n = _masterOpenRows(R.masterCheck).length; if (n) a.push('master: ' + n + ' invoice' + (n === 1 ? '' : 's')); }
   const TD = R.debtors || {};
+  const MS = mbrsJobStatus(R.mbrs);
+  if (MS.toIssue.length) a.push('MBRS: ' + MS.toIssue.length + ' to issue');
+  if (MS.failed.length) a.push('MBRS: ' + MS.failed.length + ' not in master');
   const PC = R.pvCheck || {};
   if (PC.ok && PC.changes.length) a.push('PV numbers: ' + PC.changes.length);
   if (TD.needsPatch7) a.push('trade debtors: needs Patch 7');
