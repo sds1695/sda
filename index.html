@@ -11609,6 +11609,16 @@ function printInvoice() {
       const _built = parts.map(_safe).filter(Boolean).join(' - ');
       if (_built) _t = _built;
     }
+    // Payment voucher → "PV083.26 - Payment to ET"; receipt → "RV052.26 - Receipt from FRAZ ..." (7 Dec 2026)
+    if (/payment voucher preview|receipt preview/i.test(_t)) {
+      const _r = document.getElementById('printable-invoice');
+      const _no = (((_r && _r.querySelector('.inv-no-num')) || {}).textContent || '').replace(/^[#\s]+/, '').trim();
+      let _who = (((_r && _r.querySelector('.inv-bill-name')) || {}).textContent || '').replace(/\s*\(paid to [^)]*\)\s*$/i, '').trim();
+      _who = _splitCoNo(_who).name || _who;
+      const _safe = x => String(x).replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
+      const _pv = /payment voucher/i.test(_t);
+      if (_no && _no !== '—') _t = _safe(_no + (_who ? (_pv ? ' - Payment to ' : ' - Receipt from ') + _who : (_pv ? ' - Payment' : ' - Receipt')));
+    }
     // Sales order preview → "Sales Order - [Company Name] [FY]" (2026-10-06)
     const _soInv = window._currentPreviewInv;
     if (_soInv && _soInv._doc_title === 'SALES ORDER' && /sales order/i.test(_t)) {
