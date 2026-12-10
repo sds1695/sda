@@ -23945,7 +23945,7 @@ async function loadIncomeStatement() {
 // CLIENT DEADLINES (Reminders)
 // Generates per-client tax / cosec / audit / payroll deadlines from clientMeta.
 // Rules (per user spec, 2026-05-08):
-//   Annual Return (cosec)          : anniversary of incorporation
+//   Annual Return (cosec)          : anniversary of incorporation + 1 month (10 Dec 2026, = Cosec dashboard)
 //   Beneficial Ownership (cosec)   : same as Annual Return
 //   Audit / FS                     : year_end + 6 months
 //   MBRS XBRL                      : year_end + 7 months
@@ -24114,12 +24114,15 @@ function _remBuildRows() {
       });
     }
 
-    // Annual Return + BO: anniversary of incorporation (month/day only)
+    // Annual Return + BO: due 1 month after the anniversary of incorporation
+    // (month/day only). Peter 10 Dec 2026: follow the Cosec dashboard's due
+    // dates (anniversary + 1 month, e.g. 12 Aug -> 12 Sep), not the anniversary.
     if (services.includes('cosec') && incMD) {
       for (let y = cutoff.getFullYear(); y <= today.getFullYear() + 1; y++) {
         const anniv = new Date(y, incMD.month, incMD.day);
-        push(c, 'ar', 'Annual Return', anniv, '—', y);
-        push(c, 'bo', 'Beneficial Ownership', anniv, '—', y);
+        const due = _remAddMonths(anniv, 1);
+        push(c, 'ar', 'Annual Return', due, '—', y);
+        push(c, 'bo', 'Beneficial Ownership', due, '—', y);
       }
     }
     // Resolution to approve FS — cosec task, 6 months after year-end.
