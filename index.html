@@ -4775,6 +4775,31 @@ function _buildAllocRowFromLines(inv, lines, opts) {
   return { ok: true, proposed: proposed, warnings: warnings, castDiff: castDiff, saved: savedRow, gross: r2(gross) };
 }
 
+// 22 Dec 2026: an allocation save that did not land must never void the invoice's
+// old row. Before, the "void the old rows" clean-up ran whatever save_allocation
+// answered (dropped connection, timeout, error) — INV261202's only row was voided at
+// 12 Dec 16:41 UTC (13 Dec MYT) and no replacement row ever reached the Sheet. The
+// clean-up now runs only after a confirmed save, and only when the new row's id is
+// known (read from res.alloc_id, Patch 4's shape, or res.data.alloc_id).
+async function _saveAllocChecked(invNo, data) {
+  const pre = new Set((ALLOCATIONS || []).filter(a => a.inv_no === invNo).map(a => String(a.alloc_id || '')));
+  let res = await api({ action: 'save_allocation', data });
+  let newId = (res && (res.alloc_id || (res.data && res.data.alloc_id))) || null;
+  if (!(res && res.ok) && /timed out/i.test((res && res.error) || '')) {
+    // A timeout does not mean nothing was written: look for the new row before giving up.
+    const chk = await api({ action: 'get_allocations' });
+    const landed = chk && chk.ok && (chk.data || []).find(a => a.inv_no === invNo && !pre.has(String(a.alloc_id || '')));
+    if (landed) { res = { ok: true, recovered: true, alloc_id: landed.alloc_id }; newId = landed.alloc_id; }
+  }
+  return { res: res || { ok: false, error: 'no response' }, newId: newId ? String(newId) : null };
+}
+// Void the invoice's other active rows — only when the new row's id is known.
+function _voidOldAllocs(invNo, newId) {
+  if (!newId) return 0;
+  const old = (ALLOCATIONS || []).filter(a => a.inv_no === invNo && String(a.alloc_id) !== String(newId) && !isVoided('allocations', a.alloc_id));
+  old.forEach(a => { if (a.alloc_id) addVoidId('allocations', a.alloc_id); });
+  return old.length;
+}
 async function _liveResaveAlloc(invNo, opts) {
   opts = opts || {};
   const inv = (INVOICES||[]).find(i => i.inv_no === invNo);
@@ -4784,12 +4809,10 @@ async function _liveResaveAlloc(invNo, opts) {
   const proposed = built.proposed, castDiff = built.castDiff;
   if (opts.dryRun) return built;
   if (Math.abs(castDiff) > 0.05) return { ok:false, excluded:true, error:'proposed row does not cast to gross (off RM' + castDiff.toFixed(2) + ') — not saved' };
-  const res = await api({ action: 'save_allocation', data: proposed });
-  try {
-    const newId = (res && res.data && res.data.alloc_id) || null;
-    (ALLOCATIONS||[]).filter(a => a.inv_no === invNo && (!newId || a.alloc_id !== newId) && !isVoided('allocations', a.alloc_id))
-      .forEach(a => { if (a.alloc_id) addVoidId('allocations', a.alloc_id); });
-  } catch(e) {}
+  const _sv = await _saveAllocChecked(invNo, proposed);
+  const res = _sv.res;
+  if (!res.ok) return { ok: false, error: 'allocation not saved (' + (res.error || 'no response') + ') — old row kept' };
+  try { _voidOldAllocs(invNo, _sv.newId); } catch(e) {}
   try {
     if (proposed.claude_retain > 0.005) localStorage.setItem('claude_retain_' + invNo, proposed.claude_retain);
     else localStorage.removeItem('claude_retain_' + invNo);
@@ -10259,22 +10282,17 @@ async function saveInvoice() {
     if (_ppSave > 0 && _ppSave < 100) localStorage.setItem('prep_pct_' + inv_no, _ppSave.toFixed(1));
     else localStorage.removeItem('prep_pct_' + inv_no);
   } catch(e) {}
-  const _allocRes = await api({ action: 'save_allocation', data: allocData });
-  // Auto-dedupe: GAS backend appends rather than updates, so re-saving an
-  // invoice creates parallel alloc rows that double-count in the breakdown.
-  // After a successful save_allocation, void any other active alloc rows for
-  // this invoice — the new one is canonical.
+  const _allocSv = await _saveAllocChecked(inv_no, allocData);
+  if (!_allocSv.res.ok) {
+    // The invoice itself is saved; its allocation is not. Keep the old row and the modal
+    // open so the user can press Save again (22 Dec 2026, INV261202).
+    toast('Invoice ' + inv_no + ' saved, but its allocation was NOT saved (' + (_allocSv.res.error || 'no response') + '). Nothing was removed. Press Save Invoice again.', 'error');
+    return;   // finally still runs
+  }
+  // Void any other active alloc rows for this invoice — only when the new row's id is known.
   try {
-    const newAllocId = (_allocRes && _allocRes.data && _allocRes.data.alloc_id) || null;
-    const oldAllocs = (ALLOCATIONS || []).filter(a =>
-      a.inv_no === inv_no &&
-      (!newAllocId || a.alloc_id !== newAllocId) &&
-      !isVoided('allocations', a.alloc_id)
-    );
-    if (oldAllocs.length) {
-      oldAllocs.forEach(a => { if (a.alloc_id) addVoidId('allocations', a.alloc_id); });
-      console.log(`Auto-voided ${oldAllocs.length} stale alloc row(s) for ${inv_no}`);
-    }
+    const _nVoid = _voidOldAllocs(inv_no, _allocSv.newId);
+    if (_nVoid) console.log(`Auto-voided ${_nVoid} stale alloc row(s) for ${inv_no}`);
   } catch(e) { console.warn('auto-dedupe alloc failed', e); }
   // Multi-row invoice: save the other preparer/reviewer groups' rows. They are new
   // rows (not in ALLOCATIONS yet), so the auto-dedupe above never voids them.
