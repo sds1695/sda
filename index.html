@@ -6820,9 +6820,20 @@ function runAccountingHealth(receipts, vouchers) {
     let _cancAllocDetail = 'No active allocations on cancelled invoices';
     try {
       const off = [];
-      const cancelledInvs = new Set((INVOICES||[]).filter(i => i.status === 'cancelled').map(i => i.inv_no));
+      // 21 Dec 2026: match by the invoice row's own id (inv_id), not inv_no. Two rows can
+      // share an inv_no (e.g. INV260904: one paid, one cancelled duplicate) and the old
+      // inv_no match flagged the PAID invoice's allocation; Auto-fix would have voided it.
+      // inv_no is used only for an allocation with no inv_id, and only when no live
+      // (non-cancelled) invoice carries that number.
+      const _invs = INVOICES || [];
+      const cancelledIds = new Set(_invs.filter(i => i.status === 'cancelled').map(i => String(i.inv_id || '')).filter(Boolean));
+      const liveNos = new Set(_invs.filter(i => i.status !== 'cancelled').map(i => i.inv_no));
+      const cancelledNos = new Set(_invs.filter(i => i.status === 'cancelled').map(i => i.inv_no));
       (ALLOCATIONS||[]).forEach(a => {
-        if (!cancelledInvs.has(a.inv_no)) return;
+        if (String(a.inv_no || '').startsWith('_DUP_')) return;   // already voided in the Sheet itself
+        const aid = String(a.inv_id || '');
+        const onCancelled = aid ? cancelledIds.has(aid) : (cancelledNos.has(a.inv_no) && !liveNos.has(a.inv_no));
+        if (!onCancelled) return;
         if (isVoided('allocations', a.alloc_id)) return;
         // Skip zombie rows. We check only the fields that bucketAmts actually
         // reads — gross_fee is metadata, not a bucket. If nothing is allocated
