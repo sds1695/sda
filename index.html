@@ -24840,16 +24840,24 @@ function saveSettingsMerged(changes) {
       return { ok: false, error: 'Could not read current settings from the Sheet: ' + ((rr && rr.error) || 'no response') };
     }
     const out = Object.assign({}, rr.data);
-    Object.entries(changes || {}).forEach(([k, v]) => _writeSettingValue(out, k, v));
+    const merged = {};
+    Object.entries(changes || {}).forEach(([k, v]) => {
+      if (_SYNC_MERGE_KEYS.has(k)) {
+        const rv = _readSettingValue(rr.data, k);
+        v = _syncMergeValue(k, _syncGetBase(k), v, (rv === undefined || rv === null) ? '' : rv);
+        merged[k] = v;
+      }
+      _writeSettingValue(out, k, v);
+    });
     // Send ONLY the keys this save changes (the value plus any chunk rows it adds or
     // blanks). The backend updates just the keys it is sent, so another tab or device
     // saving a different setting at the same moment can no longer write back stale
     // copies of everything else (fixed 3 Oct 2026 — a full-object save undid a clean-up).
     const delta = {};
     Object.keys(out).forEach(k => { if (out[k] !== rr.data[k]) delta[k] = out[k]; });
-    if (!Object.keys(delta).length) { SETTINGS = out; return { ok: true, unchanged: true }; }
+    if (!Object.keys(delta).length) { SETTINGS = out; return { ok: true, unchanged: true, merged }; }
     const res = await _postSettings(delta);
-    if (res && res.ok) SETTINGS = out;
+    if (res && res.ok) { SETTINGS = out; res.merged = merged; }
     return res;
   };
   const p = _settingsSaveChain.then(run, run);   // serialise saves from this tab
@@ -24869,10 +24877,80 @@ function _syncLocalValue(def) {
   return localStorage.getItem(def.lsKey) || '';
 }
 
+// ── Merge-on-upload for list-like blobs (21 Dec 2026) ─────────────────────
+// Wage-paid marks and sales orders used to be uploaded WHOLE: a laptop with an old
+// copy (or a tab left open for days) replaced the Sheet's list and wiped other
+// laptops' changes. Worse, the dashboard's automatic tidy-ups (wage-paid key
+// migration, sales-order generation) ran on page load BEFORE the start-up read
+// from the Sheet, so every load of a stale laptop uploaded its old list.
+// Now, for these blobs: (1) uploads wait for the start-up read; (2) an upload
+// applies only what THIS browser changed since its last sync (the "base" copy)
+// on top of the Sheet's current copy; (3) sales orders that share a
+// source_signature are kept once.
+const _SYNC_MERGE_KEYS = new Set(['_wage_paid_blob', '_sales_orders_blob']);
+const _SYNC_BASE_PREFIX = 'seraya_syncbase_';
+let _syncBootPullComplete = false;
+const _syncEarlyKeys = new Set();
+function _syncGetBase(k) { try { return localStorage.getItem(_SYNC_BASE_PREFIX + k); } catch(e) { return null; } }
+function _syncSetBase(k, v) { try { _origSetItem.call(localStorage, _SYNC_BASE_PREFIX + k, v == null ? '' : String(v)); } catch(e) {} }
+function _syncParse(s, dflt) { if (!s) return dflt; try { const v = JSON.parse(s); return v == null ? dflt : v; } catch(e) { return dflt; } }
+function _soTime(o) { return Date.parse((o && (o.updated_at || o.converted_at || o.created_at)) || 0) || 0; }
+function _soBetter(a, b) {   // true if a should be kept over b (same source)
+  const ca = a && a.status === 'converted', cb = b && b.status === 'converted';
+  if (ca !== cb) return ca;
+  return _soTime(a) > _soTime(b);
+}
+// baseRaw: this browser's copy at its last sync ('' / null = unknown).
+function _syncMergeValue(settingsKey, baseRaw, localRaw, remoteRaw) {
+  if (settingsKey === '_wage_paid_blob') {
+    const B = baseRaw ? _syncParse(baseRaw, null) : null;
+    const L = _syncParse(localRaw, {}), R = _syncParse(remoteRaw, {});
+    const out = Object.assign({}, R);
+    if (B && typeof B === 'object') {
+      Object.keys(L).forEach(k => { if (!(k in B) || JSON.stringify(L[k]) !== JSON.stringify(B[k])) out[k] = L[k]; });
+      Object.keys(B).forEach(k => { if (!(k in L)) delete out[k]; });
+    } else {
+      Object.keys(L).forEach(k => { if (!(k in out)) out[k] = L[k]; });   // unknown base: only add
+    }
+    return JSON.stringify(out);
+  }
+  if (settingsKey === '_sales_orders_blob') {
+    const id = o => String(o && o.so_id);
+    const B = baseRaw ? _syncParse(baseRaw, null) : null;
+    const L = _syncParse(localRaw, []), R = _syncParse(remoteRaw, []);
+    const out = new Map(); (Array.isArray(R) ? R : []).forEach(o => { if (o && o.so_id) out.set(id(o), o); });
+    const lm = new Map(); (Array.isArray(L) ? L : []).forEach(o => { if (o && o.so_id) lm.set(id(o), o); });
+    if (Array.isArray(B)) {
+      const bm = new Map(B.filter(o => o && o.so_id).map(o => [id(o), JSON.stringify(o)]));
+      lm.forEach((o, k) => { if (!bm.has(k) || bm.get(k) !== JSON.stringify(o)) out.set(k, o); });
+      bm.forEach((_, k) => { if (!lm.has(k)) out.delete(k); });
+    } else {
+      lm.forEach((o, k) => { if (!out.has(k)) out.set(k, o); });
+    }
+    // One order per source: keep the converted one, else the newer one.
+    const bySig = new Map(), drop = new Set();
+    out.forEach((o, k) => {
+      if (!o.source_signature) return;
+      const prev = bySig.get(o.source_signature);
+      if (!prev) { bySig.set(o.source_signature, k); return; }
+      if (_soBetter(o, out.get(prev))) { drop.add(prev); bySig.set(o.source_signature, k); } else drop.add(k);
+    });
+    drop.forEach(k => out.delete(k));
+    return JSON.stringify([...out.values()]);
+  }
+  return localRaw;
+}
+
 let _syncFailToastShown = false;
 let _syncRetryTimer = null;
 function pushSyncedBlob(settingsKey) {
   if (_syncSuspended) return;
+  if (settingsKey && !_syncBootPullComplete && _SYNC_MERGE_KEYS.has(settingsKey)) {
+    // Wait for the start-up read from the Sheet; it uploads these afterwards (merged).
+    _syncEarlyKeys.add(settingsKey);
+    try { ensureSyncBootPull(); } catch(e) {}
+    return;
+  }
   if (settingsKey) {
     _syncDirtyKeys.add(settingsKey);
     const pend = _syncPending(); pend.add(settingsKey); _syncSetPending(pend);
@@ -24890,6 +24968,14 @@ function pushSyncedBlob(settingsKey) {
     const res = await saveSettingsMerged(changes);
     if (res && res.ok) {
       const pend = _syncPending(); Object.keys(changes).forEach(k => pend.delete(k)); _syncSetPending(pend);
+      // Merged blobs: this browser now holds the merged copy too (other laptops' changes included).
+      Object.entries(res.merged || {}).forEach(([k, v]) => {
+        const def = SYNCED_BLOBS.find(b => b.settingsKey === k);
+        if (!def) return;
+        _syncSuspended = true;
+        try { if (_syncLocalValue(def) !== v) _syncApplyRemote(def, v); } finally { _syncSuspended = false; }
+        _syncSetBase(k, v);
+      });
       console.log('[sync] pushed', Object.keys(changes).length, 'blob(s):', Object.keys(changes));
     } else {
       console.warn('[sync] push failed — will retry in 60 s:', res && res.error);
@@ -24919,9 +25005,11 @@ async function pullSyncedBlobs(opts) {
   opts = opts || {};
   try {
     if (typeof api !== 'function') return false;
-    _syncSuspended = true;
+    // Suspend uploads only while applying the Sheet's values (not while waiting for
+    // the network), so a save made during the read is not silently dropped.
     const res = await api({ action: 'get_settings' });
     if (!res || !res.ok || typeof res.data !== 'object') { _syncSuspended = false; return false; }
+    _syncSuspended = true;
     SETTINGS = res.data;
     const pending  = _syncPending();
     const migratedV2 = !!localStorage.getItem(_SYNC_MIGRATED_KEY);
@@ -24933,6 +25021,20 @@ async function pullSyncedBlobs(opts) {
       const remoteRaw  = _readSettingValue(SETTINGS, def.settingsKey);
       const localRaw   = _syncLocalValue(def);
       const localEmpty = def.pattern ? localRaw === '{}' : !localRaw;
+      if (_SYNC_MERGE_KEYS.has(def.settingsKey)) {
+        const k = def.settingsKey;
+        const remoteEmpty = remoteRaw === undefined || remoteRaw === null || remoteRaw === '';
+        const markDirty = () => { const p = _syncPending(); p.add(k); _syncSetPending(p); _syncDirtyKeys.add(k); };
+        if (remoteEmpty) { if (!localEmpty) markDirty(); return; }
+        if (remoteRaw === localRaw) { _syncSetBase(k, remoteRaw); _syncEarlyKeys.delete(k); return; }
+        const base = _syncGetBase(k);
+        const isBootstrap = k === '_wage_paid_blob' && typeof WAGE_PAID_BOOTSTRAP !== 'undefined' && localRaw === JSON.stringify(WAGE_PAID_BOOTSTRAP);
+        const unchangedHere = !!base && base === localRaw;
+        if (localEmpty || opts.fresh || isBootstrap || (unchangedHere && !pending.has(k) && !_syncEarlyKeys.has(k))) {
+          applied += _syncApplyRemote(def, remoteRaw); _syncSetBase(k, remoteRaw); _syncEarlyKeys.delete(k); return;
+        }
+        _syncEarlyKeys.delete(k); markDirty(); return;   // this browser has changes: upload merges them
+      }
       // Newly synced data held on this device: ask once, even if the Sheet has none yet,
       // so the right device uploads it (an empty Sheet copy never overwrites it).
       if (def.v3 && !migrated && !opts.fresh && !localEmpty && remoteRaw !== localRaw) { conflicts.push(def); return; }
@@ -25035,8 +25137,15 @@ async function ensureSyncBootPull() {
   _syncBootPullPromise = (async () => {
     // Fresh device (no local wage_paid data) → the Sheet is authoritative, no question asked.
     // Existing device → pending local changes are pushed; first run asks via a banner.
-    const isFreshDevice = !localStorage.getItem('seraya_wage_paid_v1');
-    await pullSyncedBlobs({ fresh: isFreshDevice });
+    // A cleared browser holds only the built-in May starter list (WAGE_PAID_BOOTSTRAP): treat it as fresh.
+    const wpRaw = localStorage.getItem('seraya_wage_paid_v1');
+    const isFreshDevice = !wpRaw || (typeof WAGE_PAID_BOOTSTRAP !== 'undefined' && wpRaw === JSON.stringify(WAGE_PAID_BOOTSTRAP));
+    try { await pullSyncedBlobs({ fresh: isFreshDevice }); }
+    finally {
+      _syncBootPullComplete = true;
+      const early = [..._syncEarlyKeys]; _syncEarlyKeys.clear();
+      early.forEach(k => pushSyncedBlob(k));
+    }
     try { renderReminders && renderReminders(); } catch(e){}
     try { renderSalesOrders && renderSalesOrders(); } catch(e){}
     try { renderPayoutView && renderPayoutView(); } catch(e){}
