@@ -12505,6 +12505,7 @@ function scanDeadlinesDue() {
       const sameName = nameLC && (i.client_name||'').toLowerCase().trim() === nameLC;
       if (!sameId && !sameName) return false;
       if (row.task === 'tax') return !!_formCPart(i);
+      if (_COSEC_JOB_TASKS[row.task]) return _cosecJobLines(i, row.task).length > 0;
       const jt = (i.job_type||'').toLowerCase();
       // Match by job_type OR by description keywords (handles older invoices
       // that were typed before job_type was a strict field).
@@ -12668,6 +12669,33 @@ function _cp204aOrderItems(sos, clientId) {
                  linkedNo: s.status === 'converted' ? s.converted_inv_no : '' }));
 }
 
+// ── Annual Return / BO / FS resolution: the bill must name the work (22 Dec 2026) ──
+// A retainer, a bank resolution or a certified copy used to close these jobs because
+// they are all "Cosec" bills. Now one fee line must name the work, for the right year.
+const _COSEC_JOB_TASKS = { ar: 1, bo: 1, res_approve_fs: 1 };
+function _cosecJobLines(inv, task) {
+  return _extractInvoiceLineItems(inv).filter(l => !l.isDisb).map(l => l.desc).filter(d => {
+    if (task === 'ar') return /\bannual\s*returns?\b|\bar\s*20\d{2}\b/i.test(d);
+    if (task === 'bo') return /\bbeneficial\s*owner/i.test(d) && !/new\s*director|incorporation/i.test(d);
+    return !/\bmbrs\b/i.test(d) && (/\b(filing|lodg\w*|submission|approv\w*|resolutions?|circulat\w*)\b[^\n]*\b(afs|fs|financial\s*statements?)\b/i.test(d)
+      || /\b(afs|fs|financial\s*statements?)\b[^\n]*\b(filing|lodg\w*|approv\w*|resolutions?)\b/i.test(d));
+  });
+}
+// due = the job's deadline. FS resolution is due 6 months after the year end, and
+// cannot be billed before the year end whatever year the bill states.
+function _cosecJobMatches(inv, task, year, due) {
+  const lines = _cosecJobLines(inv, task);
+  if (!lines.length) return false;
+  const gap = (new Date(inv.inv_date || inv.date || '') - new Date(due)) / 86400000;
+  if (task === 'res_approve_fs' && gap < -190) return false;
+  const mon = '(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*';
+  const period = new RegExp(mon + '\\s*(?:20\\d{2})?\\s*(?:-|–|—|to)\\s*' + mon + '\\s*20\\d{2}', 'gi');   // retainer quarter, not the job's year
+  return lines.some(d => {
+    const yrs = (d.replace(period, ' ').match(/(?:^|\D)20\d{2}(?!\d)/g) || []).map(m => parseInt(m.slice(-4), 10));
+    return yrs.length ? yrs.includes(year) : (!isNaN(gap) && Math.abs(gap) <= 90);
+  });
+}
+
 function cleanupSatisfiedSOs() {
   if (typeof INVOICES === 'undefined' || !INVOICES.length) return 0;
   const sos = getAllSalesOrders();
@@ -12680,11 +12708,14 @@ function cleanupSatisfiedSOs() {
     const cIdStr = String(so.client_id);
     const cli = (CLIENTS||[]).find(c => String(c.client_id) === cIdStr);
     const nameLC = (cli && cli.name || so.client_name || '').toLowerCase().trim();
+    const oldNames = new Set((INVOICES||[]).filter(i => i.client_id && String(i.client_id) === cIdStr).map(i => (i.client_name||'').toLowerCase().trim())
+      .filter(n => n && !(CLIENTS||[]).some(c => (c.name||'').toLowerCase().trim() === n)));
     const invs = (INVOICES||[]).filter(i => {
       if (i.status === 'cancelled') return false;
+      const iName = (i.client_name||'').toLowerCase().trim();
       const sameId   = i.client_id && String(i.client_id) === cIdStr;
-      const sameName = nameLC && (i.client_name||'').toLowerCase().trim() === nameLC;
-      return sameId || sameName;
+      const sameName = nameLC && iName === nameLC;
+      return sameId || sameName || oldNames.has(iName);
     });
     if (!invs.length) return;
 
@@ -12740,6 +12771,8 @@ function cleanupSatisfiedSOs() {
           const iy = new Date(i.date).getFullYear();
           return !isNaN(iy) && Math.abs(iy - it.year) <= 1;
         })[so.so_id] || null;
+      } else if (_COSEC_JOB_TASKS[ref.task]) {
+        matched = invs.find(i => _cosecJobMatches(i, ref.task, yr, so.due_date));
       } else if (ref.task === 'tax') {
         matched = invs.find(i => _formCMatches(i, yr, () => {
           const iy = new Date(i.date).getFullYear();
@@ -24172,9 +24205,13 @@ function _remBuildRows() {
     const k = nameKey(inv.client_name);
     if (k) (invoicesByName[k] = invoicesByName[k] || []).push(inv);
   });
+  const currentNames = new Set((CLIENTS||[]).map(c => nameKey(c.name)));
   (CLIENTS||[]).forEach(c => {
     const own = invoicesByClient[c.client_id] || [];
-    const extra = (invoicesByName[nameKey(c.name)] || []).filter(inv => !own.includes(inv));
+    // A renamed client: bills carrying its ID under the old name lead to the rest under that name.
+    const names = new Set([nameKey(c.name)]);
+    own.forEach(inv => { const k = nameKey(inv.client_name); if (k && !currentNames.has(k)) names.add(k); });
+    const extra = [...names].flatMap(k => invoicesByName[k] || []).filter(inv => !own.includes(inv));
     if (extra.length) invoicesByClient[c.client_id] = own.concat(extra);
   });
 
@@ -24347,6 +24384,12 @@ function _remBuildRows() {
     if (_cp204aRevNo(row.task)) {
       const cp = cpMatch[row.client_id + '|' + row.task + '|' + row.year];
       if (cp) { autoDone = true; invRef = cp.inv_no; invDateMatched = cp.inv_date || cp.date || ''; }
+    } else if (_COSEC_JOB_TASKS[row.task]) {
+      // The invoice linked on the sales order first, then a bill that names the work.
+      const link = cpLinks['deadline:' + row.client_id + ':' + row.task + ':' + row.year];
+      const cj = (link && (INVOICES||[]).find(i => i.inv_no === link && i.status !== 'cancelled'))
+        || (invoicesByClient[row.client_id] || []).find(i => _cosecJobMatches(i, row.task, row.year, row.deadline));
+      if (cj) { autoDone = true; invRef = cj.inv_no; invDateMatched = cj.inv_date || cj.date || ''; }
     } else if (row.task === 'tax') {
       const fc = (invoicesByClient[row.client_id] || []).find(i => _formCMatches(i, row.year, () => {
         const d = new Date(i.inv_date || i.date || '');
