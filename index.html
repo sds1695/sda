@@ -24162,10 +24162,20 @@ function _remBuildRows() {
   const doneMap = _remGetDoneMap();
 
   // Index invoices per client for fast Done lookups
-  const invoicesByClient = {};
+  // By client ID, and by name: older invoices carry no client ID, and a client may
+  // have two records. Spaces and punctuation in the name are ignored (22 Dec 2026).
+  const invoicesByClient = {}, invoicesByName = {};
+  const nameKey = s => String(s || '').toLowerCase().replace(/[^a-z0-9&]/g, '');
   (INVOICES||[]).forEach(inv => {
-    if (!inv.client_id || inv.status === 'cancelled') return;
-    (invoicesByClient[inv.client_id] = invoicesByClient[inv.client_id] || []).push(inv);
+    if (inv.status === 'cancelled') return;
+    if (inv.client_id) (invoicesByClient[inv.client_id] = invoicesByClient[inv.client_id] || []).push(inv);
+    const k = nameKey(inv.client_name);
+    if (k) (invoicesByName[k] = invoicesByName[k] || []).push(inv);
+  });
+  (CLIENTS||[]).forEach(c => {
+    const own = invoicesByClient[c.client_id] || [];
+    const extra = (invoicesByName[nameKey(c.name)] || []).filter(inv => !own.includes(inv));
+    if (extra.length) invoicesByClient[c.client_id] = own.concat(extra);
   });
 
   const out = [];
