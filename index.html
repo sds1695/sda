@@ -12597,6 +12597,60 @@ function scanDeadlinesDue() {
 // auto-generated — so the pending list stays clean and doesn't bug the user
 // to issue a bill that's already gone out.
 // Returns count of SOs cleaned up.
+// ── CP204A: one invoice covers one revision (22 Dec 2026) ──────────────────
+// A client can revise CP204A up to three times a year. Every revision used to look
+// for "any CP204A invoice for the year", so one invoice closed all three.
+// items: [{ key, n (1/2/3), due, linkedNo }]; eligible(inv, item) -> bool.
+// Returns { key: inv }. Order of claim: invoice already linked to a sales order,
+// then invoices that name their revision ("1st and 2nd revision" covers both),
+// then every other invoice covers the earliest revision still open.
+const _CP204A_RE = /\bcp\s*204\s*a\b/i;
+function _cp204aRevNo(task) { const m = /^cp204a_([123])$/.exec(task || ''); return m ? +m[1] : 0; }
+function _cp204aNamedRevs(inv) {
+  const txt = ((inv.desc1 || '') + ' ' + (inv.desc2 || '')).toLowerCase();
+  const map = { '1st':1, first:1, '2nd':2, second:2, '3rd':3, third:3 };
+  const out = new Set();
+  (txt.match(/\b(1st|first|2nd|second|3rd|third)\b(?=[^.\n]{0,40}revis)/g) || []).forEach(w => out.add(map[w]));
+  return out;
+}
+function _cp204aYears(inv) {
+  const yrs = _extractInvFYYearsGlobal(inv);
+  const txt = ((inv.desc1 || '') + ' ' + (inv.desc2 || '')).toLowerCase();
+  (txt.match(/\bya\s*20\d{2}\b/g) || []).forEach(m => yrs.add(parseInt(m.slice(-4), 10)));
+  return yrs;
+}
+function _cp204aAssign(items, invs, eligible) {
+  const res = {}, used = new Set();
+  const list = items.slice().sort((a, b) => (new Date(a.due) - new Date(b.due)) || (a.n - b.n));
+  const byDate = invs.slice().sort((a, b) => (new Date(a.date) - new Date(b.date)) || String(a.inv_no).localeCompare(String(b.inv_no)));
+  list.forEach(it => {
+    if (!it.linkedNo) return;
+    used.add(String(it.linkedNo));
+    const inv = byDate.find(i => String(i.inv_no) === String(it.linkedNo));
+    res[it.key] = inv || null;
+  });
+  byDate.forEach(inv => {
+    const named = _cp204aNamedRevs(inv);
+    // Already linked to one order: only an invoice naming several revisions covers more.
+    if (!named.size || (used.has(String(inv.inv_no)) && named.size < 2)) return;
+    used.add(String(inv.inv_no));
+    list.forEach(it => { if (!(it.key in res) && named.has(it.n) && eligible(inv, it)) res[it.key] = inv; });
+  });
+  byDate.forEach(inv => {
+    if (used.has(String(inv.inv_no))) return;
+    const it = list.find(x => !(x.key in res) && eligible(inv, x));
+    if (it) { res[it.key] = inv; used.add(String(inv.inv_no)); }
+  });
+  return res;
+}
+// Sales orders of one client that are CP204A revisions, as items for _cp204aAssign.
+function _cp204aOrderItems(sos, clientId) {
+  return sos.filter(s => String(s.client_id) === String(clientId) && s.source === 'auto_deadline' && _cp204aRevNo((s.source_ref || {}).task)
+      && (s.status === 'pending' || s.status === 'shortlisted' || (s.status === 'converted' && s.converted_inv_no)))
+    .map(s => ({ key: s.so_id, n: _cp204aRevNo(s.source_ref.task), year: parseInt(s.source_ref.year, 10), due: s.due_date,
+                 linkedNo: s.status === 'converted' ? s.converted_inv_no : '' }));
+}
+
 function cleanupSatisfiedSOs() {
   if (typeof INVOICES === 'undefined' || !INVOICES.length) return 0;
   const sos = getAllSalesOrders();
@@ -12660,7 +12714,16 @@ function cleanupSatisfiedSOs() {
         form_e: /\b(form\s*e|payroll)\b/i
       };
       const kw = taskKw[ref.task];
-      matched = invs.find(i => {
+      if (_cp204aRevNo(ref.task)) {
+        // One CP204A invoice closes one revision, not all three (22 Dec 2026).
+        const cpInvs = invs.filter(i => /^cp204a/.test((i.job_type||'').toLowerCase()) || _CP204A_RE.test((i.desc1||'') + ' ' + (i.desc2||'')));
+        matched = _cp204aAssign(_cp204aOrderItems(getAllSalesOrders(), so.client_id), cpInvs, (i, it) => {
+          const yrs = _cp204aYears(i);
+          if (yrs.size) return yrs.has(it.year);
+          const iy = new Date(i.date).getFullYear();
+          return !isNaN(iy) && Math.abs(iy - it.year) <= 1;
+        })[so.so_id] || null;
+      } else matched = invs.find(i => {
         const jt = (i.job_type||'').toLowerCase();
         const jtOK = jt === target || (target === 'cosec' && (jt === 'cosec' || jt === 'cosec_retainer' || jt === 'cosec_other'));
         const kwOK = kw && kw.test((i.desc1||'') + ' ' + (i.desc2||''));
@@ -24227,10 +24290,32 @@ function _remBuildRows() {
     return years;
   };
   const FALLBACK_DAYS = 60;  // only used when description has zero year info
+  // CP204A: share the invoices out, one per revision (22 Dec 2026).
+  const cpMatch = {};
+  const cpRowsByClient = {};
+  out.forEach(r => { if (_cp204aRevNo(r.task)) (cpRowsByClient[r.client_id] = cpRowsByClient[r.client_id] || []).push(r); });
+  const cpLinks = {};
+  try { getAllSalesOrders().forEach(s => { if (s.status === 'converted' && s.converted_inv_no && s.source_signature) cpLinks[s.source_signature] = s.converted_inv_no; }); } catch(e) {}
+  Object.keys(cpRowsByClient).forEach(cid => {
+    const invs = (invoicesByClient[cid] || []).filter(i => /^cp204a/.test((i.job_type||'').toLowerCase()) || _CP204A_RE.test((i.desc1||'') + ' ' + (i.desc2||'')));
+    if (!invs.length) return;
+    Object.assign(cpMatch, _cp204aAssign(cpRowsByClient[cid].map(r => {
+      const key = r.client_id + '|' + r.task + '|' + r.year;
+      return { key, n: _cp204aRevNo(r.task), year: r.year, due: r.deadline, linkedNo: cpLinks['deadline:' + r.client_id + ':' + r.task + ':' + r.year] || '' };
+    }), invs, (i, it) => {
+      const yrs = _cp204aYears(i);
+      if (yrs.size) return yrs.has(it.year);
+      const d = new Date(i.inv_date || i.date || '');
+      return !isNaN(d) && Math.abs((d - it.due) / 86400000) <= FALLBACK_DAYS;
+    }));
+  });
   out.forEach(row => {
     const matchTypes = REM_TASK_INVOICE_MATCH[row.task] || [];
     let autoDone = false, invRef = null, invDateMatched = null;
-    if (matchTypes.length) {
+    if (_cp204aRevNo(row.task)) {
+      const cp = cpMatch[row.client_id + '|' + row.task + '|' + row.year];
+      if (cp) { autoDone = true; invRef = cp.inv_no; invDateMatched = cp.inv_date || cp.date || ''; }
+    } else if (matchTypes.length) {
       const invs = invoicesByClient[row.client_id] || [];
       // Prefer matches where the invoice's stated FY year equals row.year.
       // If no such match exists, fall back to a ±60 day window match — but only
