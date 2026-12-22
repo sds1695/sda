@@ -2785,7 +2785,26 @@ async function api(payload) {
     _apiInflight.set(rid, p);
     return p;
   }
-  return _apiSend(payload);
+  return _apiSend(payload).then(res => _applyMergedClients(payload && payload.action, res));
+}
+// Merged clients (22 Dec 2026): a client row whose type is "duplicate:<client_id>" is a
+// second record of that client. It stays in the Sheet but is left out of every list, and
+// vouchers tagged to it show under the client it was merged into. Clear the type to undo.
+let _MERGED_CLIENTS = {};
+function _applyMergedClients(action, res) {
+  try {
+    if (!res || !res.ok || !Array.isArray(res.data)) return res;
+    const remap = v => { const to = v && _MERGED_CLIENTS[String(v.client_id)]; if (to) v.client_id = to; };
+    if (action === 'get_clients') {
+      const ids = new Set(res.data.map(c => String(c.client_id)));
+      const map = {};
+      res.data.forEach(c => { const m = /^duplicate:(\S+)$/.exec(String(c.type || '')); if (m && ids.has(m[1]) && m[1] !== String(c.client_id)) map[String(c.client_id)] = m[1]; });
+      _MERGED_CLIENTS = map;
+      res.data = res.data.filter(c => !map[String(c.client_id)]);
+      (VOUCHERS || []).forEach(remap);
+    } else if (action === 'get_vouchers') res.data.forEach(remap);
+  } catch (e) { console.warn('merged clients failed', e); }
+  return res;
 }
 async function _apiSend(payload) {
   if (SESSION && SESSION.token) payload.token = SESSION.token;
