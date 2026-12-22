@@ -12504,6 +12504,7 @@ function scanDeadlinesDue() {
       const sameId = i.client_id && String(i.client_id) === cIdStr;
       const sameName = nameLC && (i.client_name||'').toLowerCase().trim() === nameLC;
       if (!sameId && !sameName) return false;
+      if (row.task === 'tax') return !!_formCPart(i);
       const jt = (i.job_type||'').toLowerCase();
       // Match by job_type OR by description keywords (handles older invoices
       // that were typed before job_type was a strict field).
@@ -12528,7 +12529,7 @@ function scanDeadlinesDue() {
         // can swap to the new year. Falls back to swapping ANY 20YY found.
         let priorYear = null;
         try {
-          const yrs = Array.from(_extractInvFYYearsGlobal(cloneSource));
+          const yrs = Array.from(row.task === 'tax' ? _cp204aYears(_formCPart(cloneSource)) : _extractInvFYYearsGlobal(cloneSource));
           if (yrs.length) priorYear = yrs[yrs.length-1];
         } catch(e) {}
         // If we still don't have a year, infer from the invoice date
@@ -12616,8 +12617,24 @@ function _cp204aNamedRevs(inv) {
 function _cp204aYears(inv) {
   const yrs = _extractInvFYYearsGlobal(inv);
   const txt = ((inv.desc1 || '') + ' ' + (inv.desc2 || '')).toLowerCase();
-  (txt.match(/\bya\s*20\d{2}\b/g) || []).forEach(m => yrs.add(parseInt(m.slice(-4), 10)));
+  // "YA2027", "YA 2027", "YA28.2.2027"
+  (txt.match(/\bya\s*(?:\d{1,2}[.\/-]\d{1,2}[.\/-])?20\d{2}\b/g) || []).forEach(m => yrs.add(parseInt(m.slice(-4), 10)));
   return yrs;
+}
+// Form C: only the invoice lines for the tax return / computation count, and the
+// year is read from those lines (22 Dec 2026). A CP204 / CP204A line, a MITRS line
+// or the line type "Tax" on its own is not a Form C bill. Returns null if none.
+function _formCPart(inv) {
+  const lines = _extractInvoiceLineItems(inv).filter(l => !l.isDisb).map(l => l.desc)
+    .filter(d => /\b(tax|form\s*c|computation)\b/i.test(d)
+      && (/\b(form\s*c|computation|tax\s*return)\b/i.test(d) || !/\b(cp\s*204\s*a?|mitrs|estimate)\b/i.test(d)));
+  return lines.length ? { desc1: lines.join(' \n '), desc2: '' } : null;
+}
+function _formCMatches(inv, year, noYearOk) {
+  const part = _formCPart(inv);
+  if (!part) return false;
+  const yrs = _cp204aYears(part);
+  return yrs.size ? yrs.has(year) : noYearOk();
 }
 function _cp204aAssign(items, invs, eligible) {
   const res = {}, used = new Set();
@@ -12723,6 +12740,11 @@ function cleanupSatisfiedSOs() {
           const iy = new Date(i.date).getFullYear();
           return !isNaN(iy) && Math.abs(iy - it.year) <= 1;
         })[so.so_id] || null;
+      } else if (ref.task === 'tax') {
+        matched = invs.find(i => _formCMatches(i, yr, () => {
+          const iy = new Date(i.date).getFullYear();
+          return !isNaN(iy) && Math.abs(iy - yr) <= 1;
+        }));
       } else matched = invs.find(i => {
         const jt = (i.job_type||'').toLowerCase();
         const jtOK = jt === target || (target === 'cosec' && (jt === 'cosec' || jt === 'cosec_retainer' || jt === 'cosec_other'));
@@ -24315,6 +24337,12 @@ function _remBuildRows() {
     if (_cp204aRevNo(row.task)) {
       const cp = cpMatch[row.client_id + '|' + row.task + '|' + row.year];
       if (cp) { autoDone = true; invRef = cp.inv_no; invDateMatched = cp.inv_date || cp.date || ''; }
+    } else if (row.task === 'tax') {
+      const fc = (invoicesByClient[row.client_id] || []).find(i => _formCMatches(i, row.year, () => {
+        const d = new Date(i.inv_date || i.date || '');
+        return !isNaN(d) && Math.abs((d - row.deadline) / 86400000) <= FALLBACK_DAYS;
+      }));
+      if (fc) { autoDone = true; invRef = fc.inv_no; invDateMatched = fc.inv_date || fc.date || ''; }
     } else if (matchTypes.length) {
       const invs = invoicesByClient[row.client_id] || [];
       // Prefer matches where the invoice's stated FY year equals row.year.
