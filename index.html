@@ -3468,6 +3468,7 @@ function showPage(id) {
     if (n.getAttribute('onclick') && n.getAttribute('onclick').includes("'" + id + "'")) n.classList.add('active');
   });
   window.__currentPageId = id;
+  try { _syncTicked = false; } catch(e) {}
   _renderPageSyncBar(id);
   if (id === 'payout')            loadPayout();
   if (id === 'receipts')          loadReceipts();
@@ -19604,6 +19605,7 @@ async function saveVoucher() {
   //     format fix in pvNextVoucherNo()/_pvNoInUse()). Catches a typed-in or
   //     auto-suggested PV number that's already used by a DIFFERENT voucher,
   //     separate from the date+payee+amount duplicate check below. ───
+  let _dupNoAccepted = false;
   if (pvNo) {
     try {
       const _sameNo = (VOUCHERS||[]).find(v => {
@@ -19616,6 +19618,7 @@ async function saveVoucher() {
           toast('Save cancelled — pick a different PV number.', 'info');
           return;
         }
+        _dupNoAccepted = true;
       }
     } catch(_e) { console.warn('PV number collision check failed', _e); }
   }
@@ -19744,10 +19747,25 @@ async function saveVoucher() {
         });
       }
     }
-    const _savedPvNo = pvNo || res.voucher_no || '';
+    // The backend gives another number when this one is already taken. If another laptop
+    // took it meanwhile, use the backend's number instead of showing the same one twice.
+    let _noTaken = false;
+    if (pvNo && res.voucher_no && pvNo !== res.voucher_no && !_dupNoAccepted) {
+      try {
+        const _now = await api({ action: 'get_vouchers' });
+        _noTaken = !!(_now && _now.ok && (_now.data || []).some(x => {
+          const vid = String(x.voucher_id || x.id || '');
+          return vid !== String(res.voucher_id || '') && vid !== String(existingId || '') &&
+            String(x.voucher_no || '').trim().toLowerCase() === pvNo.toLowerCase() &&
+            !isVoided('vouchers', vid) && !isDeleted('vouchers', vid) && !String(x.description || '').startsWith('__VOID__');
+        }));
+      } catch(e) { console.warn('PV number re-check failed', e); }
+      if (_noTaken) toast(`${pvNo} was just used by another voucher — this one is saved as ${res.voucher_no}.`, 'info');
+    }
+    const _savedPvNo = (_noTaken ? '' : pvNo) || res.voucher_no || '';
     pvAdvanceSeq(_savedPvNo); // persist sequence so next auto-number skips this one
     // If GAS assigned its own number but user had a custom one, store the override
-    if (pvNo && res.voucher_no && pvNo !== res.voucher_no) {
+    if (pvNo && res.voucher_no && pvNo !== res.voucher_no && !_noTaken) {
       try {
         const _ovr = JSON.parse(localStorage.getItem('seraya_pvno_overrides') || '{}');
         _ovr[res.voucher_no] = pvNo;
@@ -25045,7 +25063,7 @@ function saveSettingsMerged(changes) {
     const out = Object.assign({}, rr.data);
     const merged = {};
     Object.entries(changes || {}).forEach(([k, v]) => {
-      if (_SYNC_MERGE_KEYS.has(k)) {
+      if (SYNCED_BLOBS.some(d => d.settingsKey === k)) {
         const rv = _readSettingValue(rr.data, k);
         v = _syncMergeValue(k, _syncGetBase(k), v, (rv === undefined || rv === null) ? '' : rv);
         merged[k] = v;
@@ -25080,22 +25098,26 @@ function _syncLocalValue(def) {
   return localStorage.getItem(def.lsKey) || '';
 }
 
-// ── Merge-on-upload for list-like blobs (21 Dec 2026) ─────────────────────
-// Wage-paid marks and sales orders used to be uploaded WHOLE: a laptop with an old
-// copy (or a tab left open for days) replaced the Sheet's list and wiped other
-// laptops' changes. Worse, the dashboard's automatic tidy-ups (wage-paid key
-// migration, sales-order generation) ran on page load BEFORE the start-up read
-// from the Sheet, so every load of a stale laptop uploaded its old list.
-// Now, for these blobs: (1) uploads wait for the start-up read; (2) an upload
-// applies only what THIS browser changed since its last sync (the "base" copy)
-// on top of the Sheet's current copy; (3) sales orders that share a
-// source_signature are kept once.
-const _SYNC_MERGE_KEYS = new Set(['_wage_paid_blob', '_sales_orders_blob']);
+// ── Merge-on-upload for every shared list (21 Dec 2026; all lists 23 Dec 2026) ──
+// Uploads used to replace a list WHOLE, so a laptop with an old copy (or a tab left
+// open for days) wiped other laptops' changes. Now:
+//  (1) uploads wait for the start-up read;
+//  (2) an upload applies only what THIS browser changed since its last sync (the
+//      "base" copy) on top of the Sheet's current copy;
+//  (3) an upload never rewrites this browser's copy. Other laptops' changes arrive
+//      through the start-up read or the idle refresh (_syncIdleRefresh), so an edit
+//      made while an upload is running is never overwritten.
+// Snapshots are one unit: never mixed from two laptops, the changed copy is kept.
+const _SYNC_WHOLE_KEYS = new Set(['_excel_snapshot_blob', '_excel_line_snapshot_blob', '_excel_vouchers_blob', '_outstanding_invs_blob', '_last_recon_cutoff_blob']);
 const _SYNC_BASE_PREFIX = 'seraya_syncbase_';
 let _syncBootPullComplete = false;
+let _syncLastReadAt = 0;
 const _syncEarlyKeys = new Set();
 function _syncGetBase(k) { try { return localStorage.getItem(_SYNC_BASE_PREFIX + k); } catch(e) { return null; } }
-function _syncSetBase(k, v) { try { _origSetItem.call(localStorage, _SYNC_BASE_PREFIX + k, v == null ? '' : String(v)); } catch(e) {} }
+function _syncSetBase(k, v) {
+  try { _origSetItem.call(localStorage, _SYNC_BASE_PREFIX + k, v == null ? '' : String(v)); }
+  catch(e) { try { _origRemoveItem.call(localStorage, _SYNC_BASE_PREFIX + k); } catch(_) {} }   // storage full: unknown base is safe, an old one is not
+}
 function _syncParse(s, dflt) { if (!s) return dflt; try { const v = JSON.parse(s); return v == null ? dflt : v; } catch(e) { return dflt; } }
 function _soTime(o) { return Date.parse((o && (o.updated_at || o.converted_at || o.created_at)) || 0) || 0; }
 function _soBetter(a, b) {   // true if a should be kept over b (same source)
@@ -25103,8 +25125,56 @@ function _soBetter(a, b) {   // true if a should be kept over b (same source)
   if (ca !== cb) return ca;
   return _soTime(a) > _soTime(b);
 }
-// baseRaw: this browser's copy at its last sync ('' / null = unknown).
+// Lists: match items by id / code, else by content (an edit is then "old out, new in").
+function _syncIndexArr(arr) {
+  const m = new Map(), seen = {};
+  arr.forEach(x => {
+    let id = (x && typeof x === 'object' && !Array.isArray(x)) ? (x.id != null && x.id !== '' ? 'i:' + x.id : (x.code != null && x.code !== '' ? 'c:' + x.code : null)) : null;
+    if (id === null) id = 'j:' + JSON.stringify(x);
+    seen[id] = (seen[id] || 0) + 1;
+    m.set(id + '#' + seen[id], x);
+  });
+  return m;
+}
+function _syncMergeArr(B, L, R) {
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const b = _syncIndexArr(B || []), l = _syncIndexArr(L), r = _syncIndexArr(R), out = [];
+  l.forEach((x, k) => {
+    if (b.has(k) && same(x, b.get(k))) { if (r.has(k)) out.push(r.get(k)); return; }   // untouched here: the Sheet decides
+    out.push(!B && r.has(k) ? r.get(k) : x);                                            // added / edited here
+  });
+  // Added on another laptop, or deleted here but edited there: keep. New items at the top stay at the top.
+  const top = [], end = []; let pastKnown = false;
+  r.forEach((x, k) => {
+    if (l.has(k)) { pastKnown = true; return; }
+    if (b.has(k) && same(x, b.get(k))) return;   // deleted here
+    (pastKnown ? end : top).push(x);
+  });
+  return (out.length ? top : []).concat(out, out.length ? end : top.concat(end));
+}
+function _syncMergeObj(B, L, R) {
+  const js = JSON.stringify, has = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
+  const out = Object.assign({}, R);
+  Object.keys(L).forEach(k => {
+    if (has(B, k) && js(L[k]) === js(B[k])) return;             // untouched here
+    if (!has(R, k)) { out[k] = L[k]; return; }
+    if (Array.isArray(L[k]) && Array.isArray(R[k])) { out[k] = _syncMergeArr(has(B, k) && Array.isArray(B[k]) ? B[k] : null, L[k], R[k]); return; }
+    if (B) out[k] = L[k];                                       // edited here; unknown base: only add
+  });
+  Object.keys(B || {}).forEach(k => { if (!has(L, k) && has(R, k) && js(R[k]) === js(B[k])) delete out[k]; });
+  return out;
+}
+function _syncMergeText(baseRaw, localRaw, remoteRaw) {   // free text: keep this copy, add lines written elsewhere
+  const b = new Set(String(baseRaw || '').split('\n')), l = new Set(localRaw.split('\n'));
+  const add = remoteRaw.split('\n').filter(x => x.trim() && !b.has(x) && !l.has(x));
+  return add.length ? localRaw + (localRaw && !localRaw.endsWith('\n') ? '\n' : '') + add.join('\n') : localRaw;
+}
+// baseRaw: this browser's copy at its last sync (null / '' = unknown).
 function _syncMergeValue(settingsKey, baseRaw, localRaw, remoteRaw) {
+  localRaw  = localRaw  == null ? '' : String(localRaw);
+  remoteRaw = remoteRaw == null ? '' : String(remoteRaw);
+  if (!remoteRaw || remoteRaw === localRaw) return localRaw;    // the Sheet has no copy: ours, whole
+  if (baseRaw && baseRaw === localRaw)  return remoteRaw;       // nothing changed here
   if (settingsKey === '_wage_paid_blob') {
     const B = baseRaw ? _syncParse(baseRaw, null) : null;
     const L = _syncParse(localRaw, {}), R = _syncParse(remoteRaw, {});
@@ -25141,23 +25211,78 @@ function _syncMergeValue(settingsKey, baseRaw, localRaw, remoteRaw) {
     drop.forEach(k => out.delete(k));
     return JSON.stringify([...out.values()]);
   }
-  return localRaw;
+  if (baseRaw && baseRaw === remoteRaw) return localRaw;        // only this browser changed it
+  if (_SYNC_WHOLE_KEYS.has(settingsKey)) return localRaw;
+  if (!localRaw) return baseRaw ? '' : remoteRaw;               // reset here on purpose / nothing here
+  let L, R, B = null;
+  try { L = JSON.parse(localRaw); R = JSON.parse(remoteRaw); } catch(e) { return _syncMergeText(baseRaw, localRaw, remoteRaw); }
+  try { B = baseRaw ? JSON.parse(baseRaw) : null; } catch(e) {}
+  const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (Array.isArray(L) && Array.isArray(R)) return JSON.stringify(_syncMergeArr(Array.isArray(B) ? B : null, L, R));
+  if (isObj(L) && isObj(R)) return JSON.stringify(_syncMergeObj(isObj(B) ? B : null, L, R));
+  return typeof L === 'string' || typeof L === 'number' ? _syncMergeText(baseRaw, localRaw, remoteRaw) : localRaw;
+}
+
+// ── Check after upload ─────────────────────────────────────────────────────
+// Two laptops saving in the same few seconds both read the Sheet before either writes,
+// so the later write can drop the earlier one. 15-20 seconds after an upload, read the
+// Sheet again and put back whatever of ours is missing. Someone else's newer value for
+// the same item is left alone.
+const _syncUnverified = new Map();   // settingsKey -> { steps: [[base, sent], …], tries }
+let _syncVerifyTimer = null;
+function _syncCanon(raw) {           // same content in another order counts as the same
+  try {
+    const v = JSON.parse(raw), arr = x => x.map(y => JSON.stringify(y)).sort();
+    if (Array.isArray(v)) return JSON.stringify(arr(v));
+    if (v && typeof v === 'object') return JSON.stringify(Object.keys(v).sort().map(k => [k, Array.isArray(v[k]) ? arr(v[k]) : v[k]]));
+  } catch(e) {}
+  return JSON.stringify([...new Set(String(raw).split('\n').filter(x => x.trim()))].sort());
+}
+function _syncScheduleVerify() {
+  if (_syncVerifyTimer) clearTimeout(_syncVerifyTimer);
+  _syncVerifyTimer = setTimeout(() => {
+    _syncVerifyTimer = null;
+    const run = async () => {
+      const keys = [..._syncUnverified.keys()];
+      if (!keys.length) return;
+      const rr = await api({ action: 'get_settings' });
+      if (!rr || !rr.ok || !rr.data || typeof rr.data !== 'object') { _syncScheduleVerify(); return; }
+      const out = Object.assign({}, rr.data), redo = [];
+      keys.forEach(k => {
+        const u = _syncUnverified.get(k), now = _readSettingValue(rr.data, k);
+        const cur = now === undefined || now === null ? '' : String(now);
+        // Replay each upload since the last check: the Sheet's own changes win, ours fill what is missing.
+        let want = cur;
+        u.steps.forEach(([base, sent]) => { want = _syncMergeValue(k, base, want, sent); });
+        if (_syncCanon(want) === _syncCanon(cur) || ++u.tries > 5) { _syncUnverified.delete(k); return; }
+        _writeSettingValue(out, k, want); redo.push(k);
+      });
+      if (!redo.length) return;
+      const delta = {};
+      Object.keys(out).forEach(k => { if (out[k] !== rr.data[k]) delta[k] = out[k]; });
+      const res = await _postSettings(delta);
+      if (res && res.ok) SETTINGS = out;
+      console.log('[sync] put back changes lost to a simultaneous save:', redo);
+      _syncLastReadAt = 0;
+      _syncScheduleVerify();
+    };
+    const p = _settingsSaveChain.then(run, run);
+    _settingsSaveChain = p.catch(() => {});
+  }, 15000 + Math.random() * 5000);   // longer than a slow read + write by another laptop
 }
 
 let _syncFailToastShown = false;
 let _syncRetryTimer = null;
 function pushSyncedBlob(settingsKey) {
   if (_syncSuspended) return;
-  if (settingsKey && !_syncBootPullComplete && _SYNC_MERGE_KEYS.has(settingsKey)) {
+  if (settingsKey) { const pend = _syncPending(); pend.add(settingsKey); _syncSetPending(pend); }
+  if (settingsKey && !_syncBootPullComplete) {
     // Wait for the start-up read from the Sheet; it uploads these afterwards (merged).
     _syncEarlyKeys.add(settingsKey);
-    try { ensureSyncBootPull(); } catch(e) {}
+    if (SESSION && SESSION.token) { try { ensureSyncBootPull(); } catch(e) {} }
     return;
   }
-  if (settingsKey) {
-    _syncDirtyKeys.add(settingsKey);
-    const pend = _syncPending(); pend.add(settingsKey); _syncSetPending(pend);
-  }
+  if (settingsKey) _syncDirtyKeys.add(settingsKey);
   if (_syncPushTimer) return;
   _syncPushTimer = setTimeout(async () => {
     _syncPushTimer = null;
@@ -25170,15 +25295,20 @@ function pushSyncedBlob(settingsKey) {
     if (!Object.keys(changes).length) return;
     const res = await saveSettingsMerged(changes);
     if (res && res.ok) {
-      const pend = _syncPending(); Object.keys(changes).forEach(k => pend.delete(k)); _syncSetPending(pend);
-      // Merged blobs: this browser now holds the merged copy too (other laptops' changes included).
-      Object.entries(res.merged || {}).forEach(([k, v]) => {
-        const def = SYNCED_BLOBS.find(b => b.settingsKey === k);
-        if (!def) return;
-        _syncSuspended = true;
-        try { if (_syncLocalValue(def) !== v) _syncApplyRemote(def, v); } finally { _syncSuspended = false; }
-        _syncSetBase(k, v);
+      const pend = _syncPending();
+      // Changed again while uploading: still pending, the next upload sends the rest.
+      Object.keys(changes).forEach(k => { if (!_syncDirtyKeys.has(k)) pend.delete(k); });
+      _syncSetPending(pend);
+      let others = false;
+      Object.keys(changes).forEach(k => {
+        if (!_SYNC_WHOLE_KEYS.has(k)) {
+          const u = _syncUnverified.get(k);   // not yet checked: keep the earlier starting point
+          _syncUnverified.set(k, { steps: (u ? u.steps : []).concat([[_syncGetBase(k), changes[k]]]), tries: 0 });
+        }
+        _syncSetBase(k, changes[k]); if (res.merged && res.merged[k] !== changes[k]) others = true;
       });
+      if (_syncUnverified.size) _syncScheduleVerify();
+      if (others) _syncLastReadAt = 0;   // the Sheet also holds other laptops' changes: read them at the next idle moment
       console.log('[sync] pushed', Object.keys(changes).length, 'blob(s):', Object.keys(changes));
     } else {
       console.warn('[sync] push failed — will retry in 60 s:', res && res.error);
@@ -25211,42 +25341,41 @@ async function pullSyncedBlobs(opts) {
     // Suspend uploads only while applying the Sheet's values (not while waiting for
     // the network), so a save made during the read is not silently dropped.
     const res = await api({ action: 'get_settings' });
-    if (!res || !res.ok || typeof res.data !== 'object') { _syncSuspended = false; return false; }
+    if (!res || !res.ok || !res.data || typeof res.data !== 'object') return false;
+    if (opts.stillIdle && !opts.stillIdle()) return false;   // the user started typing meanwhile: try later
     _syncSuspended = true;
     SETTINGS = res.data;
+    _syncLastReadAt = Date.now();
     const pending  = _syncPending();
     const migratedV2 = !!localStorage.getItem(_SYNC_MIGRATED_KEY);
     const migratedV3 = !!localStorage.getItem(_SYNC_MIGRATED_V3);
     const conflicts = [];
     let applied = 0;
     SYNCED_BLOBS.forEach(def => {
+      const k = def.settingsKey;
+      const ownRule    = k === '_wage_paid_blob' || k === '_sales_orders_blob';   // never asked about
       const migrated   = def.v3 ? migratedV3 : migratedV2;
-      const remoteRaw  = _readSettingValue(SETTINGS, def.settingsKey);
+      const remoteRaw  = _readSettingValue(SETTINGS, k);
       const localRaw   = _syncLocalValue(def);
       const localEmpty = def.pattern ? localRaw === '{}' : !localRaw;
-      if (_SYNC_MERGE_KEYS.has(def.settingsKey)) {
-        const k = def.settingsKey;
-        const remoteEmpty = remoteRaw === undefined || remoteRaw === null || remoteRaw === '';
-        const markDirty = () => { const p = _syncPending(); p.add(k); _syncSetPending(p); _syncDirtyKeys.add(k); };
-        if (remoteEmpty) { if (!localEmpty) markDirty(); return; }
-        if (remoteRaw === localRaw) { _syncSetBase(k, remoteRaw); _syncEarlyKeys.delete(k); return; }
-        const base = _syncGetBase(k);
-        const isBootstrap = k === '_wage_paid_blob' && typeof WAGE_PAID_BOOTSTRAP !== 'undefined' && localRaw === JSON.stringify(WAGE_PAID_BOOTSTRAP);
-        const unchangedHere = !!base && base === localRaw;
-        if (localEmpty || opts.fresh || isBootstrap || (unchangedHere && !pending.has(k) && !_syncEarlyKeys.has(k))) {
-          applied += _syncApplyRemote(def, remoteRaw); _syncSetBase(k, remoteRaw); _syncEarlyKeys.delete(k); return;
-        }
-        _syncEarlyKeys.delete(k); markDirty(); return;   // this browser has changes: upload merges them
-      }
+      const remoteEmpty = remoteRaw === undefined || remoteRaw === null || remoteRaw === '';
+      const base = _syncGetBase(k);
+      const changedHere = pending.has(k) || _syncEarlyKeys.has(k);
+      const settle = () => { _syncEarlyKeys.delete(k); pending.delete(k); };
       // Newly synced data held on this device: ask once, even if the Sheet has none yet,
       // so the right device uploads it (an empty Sheet copy never overwrites it).
-      if (def.v3 && !migrated && !opts.fresh && !localEmpty && remoteRaw !== localRaw) { conflicts.push(def); return; }
-      if (pending.has(def.settingsKey)) { _syncDirtyKeys.add(def.settingsKey); return; }   // local change not yet pushed
-      if (remoteRaw === undefined || remoteRaw === null || remoteRaw === '') return;       // nothing remote — keep local
-      if (remoteRaw === localRaw) return;
-      if (!migrated && !opts.fresh && !localEmpty) { conflicts.push(def); return; }        // first run: ask, don't overwrite
-      applied += _syncApplyRemote(def, remoteRaw);
+      if (!ownRule && !migrated && !opts.fresh && !localEmpty && remoteRaw !== localRaw && (def.v3 || (!remoteEmpty && !changedHere))) { conflicts.push(def); return; }
+      if (remoteEmpty) { if (!localEmpty && (ownRule || changedHere)) { pending.add(k); _syncDirtyKeys.add(k); } return; }   // Sheet has none: keep ours
+      const rRaw = String(remoteRaw);
+      if (rRaw === localRaw) { _syncSetBase(k, rRaw); settle(); return; }
+      const isBootstrap = k === '_wage_paid_blob' && typeof WAGE_PAID_BOOTSTRAP !== 'undefined' && localRaw === JSON.stringify(WAGE_PAID_BOOTSTRAP);
+      const editedHere = changedHere || (ownRule && !localEmpty) || (!!base && !localEmpty && base !== localRaw);
+      if (opts.fresh || isBootstrap || (localEmpty && !(changedHere && base)) || (!!base && base === localRaw) || !editedHere) {
+        applied += _syncApplyRemote(def, rRaw); _syncSetBase(k, _syncLocalValue(def)); settle(); return;
+      }
+      _syncEarlyKeys.delete(k); pending.add(k); _syncDirtyKeys.add(k);   // this browser has changes: the upload merges them
     });
+    _syncSetPending(pending);
     _syncSuspended = false;
     if (_syncDirtyKeys.size) pushSyncedBlob();
     if (conflicts.length) _showSyncChoiceBanner(conflicts);
@@ -25264,6 +25393,47 @@ async function pullSyncedBlobs(opts) {
     return false;
   }
 }
+
+// ── Idle refresh (23 Dec 2026) ─────────────────────────────────────────────
+// An open dashboard re-reads the shared lists when the user comes back to the tab and
+// every 5 minutes, then redraws the page if anything changed. Never while a window
+// (modal) is open, a field has the cursor, a note is being edited, boxes are ticked
+// for an action, or something was typed / clicked in the last minute.
+let _syncLastInputAt = 0, _syncTicked = false, _syncRefreshing = false, _syncWantRefresh = false;
+function _syncUiBusy() {
+  if (Date.now() - _syncLastInputAt < 60000 || _syncTicked) return true;
+  if (document.querySelector('.modal-overlay.open, #sync-choice-banner, [id^="note-body-"]')) return true;
+  const a = document.activeElement;
+  if (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName || ''))) return true;
+  const p = document.getElementById('alloc-settings-panel');
+  return !!(p && p.offsetParent !== null);
+}
+async function _syncIdleRefresh() {
+  if (_syncRefreshing || !_syncBootPullComplete || document.hidden || !(SESSION && SESSION.token)) return;
+  if (!_syncWantRefresh && Date.now() - _syncLastReadAt < 5 * 60 * 1000) return;
+  if (_syncUiBusy() || _syncPushTimer || _syncDirtyKeys.size || _syncUnverified.size) return;
+  _syncRefreshing = true;
+  try {
+    const run = () => pullSyncedBlobs({ stillIdle: () => !_syncUiBusy() && !_syncUnverified.size && !_syncDirtyKeys.size });
+    const p = _settingsSaveChain.then(run, run);   // never at the same time as an upload
+    _settingsSaveChain = p.catch(() => {});
+    const applied = await p;
+    if (applied === false) return;
+    _syncWantRefresh = false;
+    if (applied > 0) refreshCurrentPage();
+  } finally { _syncRefreshing = false; }
+}
+['input', 'pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => { _syncLastInputAt = Date.now(); }, true));
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t && t.type === 'checkbox' && t.closest && t.closest('.page') && !t.closest('#rem-todos')) _syncTicked = true;
+}, true);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  if (Date.now() - _syncLastReadAt > 60000) _syncWantRefresh = true;
+  _syncIdleRefresh().catch(e => console.warn('[sync] refresh failed:', e));
+});
+setInterval(() => { _syncIdleRefresh().catch(e => console.warn('[sync] refresh failed:', e)); }, 30000);
 
 // One-time per device: this browser's data differs from the Sheet for some blobs.
 // Only the Principal can make this browser's copy the master; anyone can adopt the Sheet's.
@@ -25296,6 +25466,8 @@ function _showSyncChoiceBanner(defs) {
         if (extra.length) { _syncSuspended = true; _origSetItem.call(localStorage, so.lsKey, JSON.stringify(loc.concat(extra))); _syncSuspended = false; }
       }
     } catch(e) { _syncSuspended = false; console.warn('[sync] sales-order merge skipped:', e); }
+    // "Keep this copy": measure changes from the Sheet's copy, so this one wins in full.
+    defs.forEach(d => { const rv = _readSettingValue(SETTINGS, d.settingsKey); _syncSetBase(d.settingsKey, rv === undefined || rv === null ? '' : rv); });
     const pend = _syncPending(); defs.forEach(d => pend.add(d.settingsKey)); _syncSetPending(pend);
     defs.forEach(d => _syncDirtyKeys.add(d.settingsKey));
     done(); pushSyncedBlob();
@@ -25304,7 +25476,7 @@ function _showSyncChoiceBanner(defs) {
   document.getElementById('sync-use-sheet').onclick = () => {
     if (!confirm('Replace this browser\'s copy of: ' + names + '\n\nwith the Google Sheet\'s copy? The page will reload.')) return;
     _syncSuspended = true;
-    defs.forEach(d => { const rv = _readSettingValue(SETTINGS, d.settingsKey); if (rv !== undefined && rv !== null && rv !== '') _syncApplyRemote(d, rv); });
+    defs.forEach(d => { const rv = _readSettingValue(SETTINGS, d.settingsKey); if (rv !== undefined && rv !== null && rv !== '') { _syncApplyRemote(d, String(rv)); _syncSetBase(d.settingsKey, _syncLocalValue(d)); } });
     try { const pend = _syncPending(); defs.forEach(d => pend.delete(d.settingsKey)); _syncSetPending(pend); } catch(e) {}
     _syncSuspended = false;
     done(); location.reload();
@@ -25343,12 +25515,16 @@ async function ensureSyncBootPull() {
     // A cleared browser holds only the built-in May starter list (WAGE_PAID_BOOTSTRAP): treat it as fresh.
     const wpRaw = localStorage.getItem('seraya_wage_paid_v1');
     const isFreshDevice = !wpRaw || (typeof WAGE_PAID_BOOTSTRAP !== 'undefined' && wpRaw === JSON.stringify(WAGE_PAID_BOOTSTRAP));
-    try { await pullSyncedBlobs({ fresh: isFreshDevice }); }
-    finally {
-      _syncBootPullComplete = true;
-      const early = [..._syncEarlyKeys]; _syncEarlyKeys.clear();
-      early.forEach(k => pushSyncedBlob(k));
+    const got = await pullSyncedBlobs({ fresh: isFreshDevice });
+    if (got === false) {
+      // Not read (login expired, no connection): changes keep waiting; try again after sign-in or in 60 s.
+      _syncBootPullDone = false;
+      setTimeout(() => { if (!_syncBootPullDone && SESSION && SESSION.token) ensureSyncBootPull().catch(() => {}); }, 60000);
+      return;
     }
+    _syncBootPullComplete = true;
+    const early = [..._syncEarlyKeys]; _syncEarlyKeys.clear();
+    early.forEach(k => pushSyncedBlob(k));
     try { renderReminders && renderReminders(); } catch(e){}
     try { renderSalesOrders && renderSalesOrders(); } catch(e){}
     try { renderPayoutView && renderPayoutView(); } catch(e){}
